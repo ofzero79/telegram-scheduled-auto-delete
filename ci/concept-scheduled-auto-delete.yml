@@ -1,0 +1,59 @@
+name: Concept — Scheduled Post Auto-Delete
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, concept/scheduled-auto-delete ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 300
+
+    steps:
+      - name: Check out concept repository
+        uses: actions/checkout@v4
+        with:
+          path: concept
+
+      - name: Check out Telegram-iOS at pinned commit
+        run: |
+          BASE_COMMIT=$(cat concept/BASE_COMMIT)
+          git clone --filter=blob:none https://github.com/TelegramMessenger/Telegram-iOS.git telegram-ios
+          cd telegram-ios
+          git checkout --detach "$BASE_COMMIT"
+          git submodule update --init --recursive --depth 1 --jobs 8
+
+      - name: Apply patch
+        run: |
+          cd telegram-ios
+          git apply --check ../concept/changes.patch
+          git apply ../concept/changes.patch
+
+      - name: Select Xcode
+        run: |
+          cd telegram-ios
+          XCODE_VERSION=$(python3 -c 'import json;print(json.load(open("versions.json"))["xcode"])')
+          if [ -d "/Applications/Xcode_$XCODE_VERSION.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer"
+          else
+            echo "Xcode $XCODE_VERSION is not installed; using default Xcode."
+          fi
+          xcodebuild -version
+
+      - name: Restore Bazel cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: bazel-${{ runner.os }}-${{ hashFiles('telegram-ios/versions.json') }}-${{ github.sha }}
+          restore-keys: |
+            bazel-${{ runner.os }}-${{ hashFiles('telegram-ios/versions.json') }}-
+
+      - name: Build ChatScheduleTimeController and ScheduledAutoDelete
+        run: |
+          cd telegram-ios
+          echo "build --keep_going" >> .bazelrc
+          python3 build-system/Make/Make.py build \
+            --configurationPath=build-system/template_minimal_development_configuration.json \
+            --buildNumber=1 \
+            --configuration=debug_sim_arm64

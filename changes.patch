@@ -1,0 +1,1446 @@
+diff --git a/Telegram/Telegram-iOS/en.lproj/Localizable.strings b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
+index 0c6e4e2..90742c2 100644
+--- a/Telegram/Telegram-iOS/en.lproj/Localizable.strings
++++ b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
+@@ -17342,3 +17342,11 @@ Error: %8$@";
+ "VoiceOver.Reactions.ShowAll" = "Show All Reactions";
+ "VoiceOver.Reactions.Premium" = "Premium Reactions";
+ "VoiceOver.Passcode.Incorrect" = "Incorrect passcode. Please try again.";
++
++"ScheduleMessage.AutoDelete" = "Auto-Delete";
++"ScheduleMessage.AutoDelete.Off" = "Off";
++"ScheduleMessage.AutoDelete.Custom" = "Custom...";
++"ScheduleMessage.AutoDelete.CustomTitle" = "Custom Auto-Delete";
++"ScheduleMessage.AutoDelete.CustomDescription" = "Choose the exact time after publishing when this post should be deleted.";
++"ScheduleMessage.AutoDelete.CustomApply" = "Set Timer";
++"ScheduleMessage.AutoDelete.Back" = "Back";
+diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
+index 116004c..8f5d9da 100644
+--- a/submodules/TelegramUI/BUILD
++++ b/submodules/TelegramUI/BUILD
+@@ -343,6 +343,7 @@ swift_library(
+         "//submodules/TelegramUI/Components/MediaEditorBottomControls",
+         "//submodules/TelegramUI/Components/ChatMediaSend",
+         "//submodules/TelegramUI/Components/ChatScheduleTimeController",
++        "//submodules/TelegramUI/Components/Chat/ScheduledAutoDelete",
+         "//submodules/ICloudResources",
+         "//submodules/TelegramUI/Components/LegacyCamera",
+         "//submodules/TelegramUI/Components/ChatTextInputMediaRecordingButton",
+diff --git a/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/BUILD b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/BUILD
+new file mode 100644
+index 0000000..b2fb715
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/BUILD
+@@ -0,0 +1,23 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
++
++swift_library(
++    name = "ScheduledAutoDelete",
++    module_name = "ScheduledAutoDelete",
++    srcs = glob([
++        "Sources/**/*.swift",
++    ]),
++    copts = [
++        "-warnings-as-errors",
++    ],
++    deps = [
++        "//submodules/Display",
++        "//submodules/TelegramPresentationData",
++        "//submodules/ComponentFlow",
++        "//submodules/TelegramUI/Components/GlassBackgroundComponent",
++        "//submodules/TelegramUI/Components/PlainButtonComponent",
++        "//submodules/TelegramUI/Components/ButtonComponent",
++    ],
++    visibility = [
++        "//visibility:public",
++    ],
++)
+diff --git a/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteConfig.swift b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteConfig.swift
+new file mode 100644
+index 0000000..3c13b3e
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteConfig.swift
+@@ -0,0 +1,116 @@
++import Foundation
++
++/// Presets shown in the Schedule Message sheet's Auto-Delete menu.
++/// Values represent seconds *after* the scheduled post is published.
++public enum ScheduledAutoDeletePreset: Int32, CaseIterable, Equatable, Codable {
++    case oneHour = 3_600
++    case sixHours = 21_600
++    case twelveHours = 43_200
++    case oneDay = 86_400
++}
++
++/// Visual urgency phase of a published post's countdown ring.
++public enum ScheduledAutoDeletePhase: Equatable {
++    case normal
++    case warning   // <= 2 hours remaining (or <= 33% of short durations)
++    case urgent    // <= 30 minutes remaining (or <= 10% of short durations)
++    case expired
++}
++
++/// Pure validation, clamping, phase computation, and formatting for per-post auto-delete durations.
++public enum ScheduledAutoDeleteConfig {
++    /// Minimum allowed custom duration: 1 minute.
++    public static let minDurationSeconds: Int32 = 60
++    /// Maximum allowed custom duration: 30 days.
++    public static let maxDurationSeconds: Int32 = 30 * 86_400
++
++    /// Standard menu presets in display order (excluding Off and Custom...).
++    public static let presets: [Int32] = ScheduledAutoDeletePreset.allCases.map(\.rawValue)
++
++    /// Clamps any user-selected duration into `[minDurationSeconds, maxDurationSeconds]`.
++    /// Returns `nil` when `seconds` is `nil` or non-positive (meaning Auto-Delete is Off).
++    public static func normalizedDuration(_ seconds: Int32?) -> Int32? {
++        guard let seconds, seconds > 0 else {
++            return nil
++        }
++        return min(max(seconds, Self.minDurationSeconds), Self.maxDurationSeconds)
++    }
++
++    /// Combines days, hours, and minutes from the custom wheel picker into clamped seconds.
++    public static func customDuration(days: Int, hours: Int, minutes: Int) -> Int32 {
++        let clampedDays = max(0, min(days, 30))
++        let clampedHours = max(0, min(hours, 23))
++        let clampedMinutes = max(0, min(minutes, 59))
++        let total = Int64(clampedDays) * 86_400 + Int64(clampedHours) * 3_600 + Int64(clampedMinutes) * 60
++        let bounded = min(max(total, Int64(Self.minDurationSeconds)), Int64(Self.maxDurationSeconds))
++        return Int32(bounded)
++    }
++
++    /// Breaks a duration in seconds into `(days, hours, minutes)` for the custom wheel picker.
++    public static func components(from seconds: Int32) -> (days: Int, hours: Int, minutes: Int) {
++        let clamped = Int(min(max(seconds, Self.minDurationSeconds), Self.maxDurationSeconds))
++        let days = clamped / 86_400
++        let hours = (clamped % 86_400) / 3_600
++        let minutes = (clamped % 3_600) / 60
++        return (days, hours, minutes)
++    }
++
++    /// Computes the remaining fraction in `0.0 ... 1.0` for the circular countdown ring.
++    public static func progress(remainingSeconds: TimeInterval, totalSeconds: Int32) -> Double {
++        guard totalSeconds > 0 else {
++            return 0.0
++        }
++        let raw = remainingSeconds / Double(totalSeconds)
++        return min(max(raw, 0.0), 1.0)
++    }
++
++    /// Computes the color/urgency phase for a live countdown badge.
++    public static func phase(remainingSeconds: TimeInterval, totalSeconds: Int32) -> ScheduledAutoDeletePhase {
++        if remainingSeconds <= 0 {
++            return .expired
++        }
++        let total = Double(max(totalSeconds, 1))
++        let urgentThreshold = min(1_800.0, total * 0.10)   // last 30m (or 10% for short timers)
++        let warningThreshold = min(7_200.0, total * 0.34)  // last 2h (or 34% for short timers)
++        if remainingSeconds <= urgentThreshold {
++            return .urgent
++        }
++        if remainingSeconds <= warningThreshold {
++            return .warning
++        }
++        return .normal
++    }
++
++    /// Compact human-readable label for the Schedule sheet row and menu items.
++    public static func displayLabel(for seconds: Int32?) -> String {
++        guard let seconds = Self.normalizedDuration(seconds) else {
++            return "Off"
++        }
++        if seconds % 86_400 == 0 {
++            let days = seconds / 86_400
++            return days == 1 ? "1 day" : "\(days) days"
++        }
++        if seconds % 3_600 == 0 {
++            let hours = seconds / 3_600
++            return hours == 1 ? "1 hour" : "\(hours) hours"
++        }
++        if seconds % 60 == 0 {
++            let minutes = seconds / 60
++            return minutes == 1 ? "1 min" : "\(minutes) mins"
++        }
++        return "\(seconds)s"
++    }
++
++    /// Tabular `H:MM:SS` (or `Dd HH:MM:SS` for >= 24h) countdown text for the message pill.
++    public static func formatCountdown(_ remainingSeconds: TimeInterval) -> String {
++        let clamped = max(0, Int(remainingSeconds.rounded()))
++        let days = clamped / 86_400
++        let hours = (clamped % 86_400) / 3_600
++        let minutes = (clamped % 3_600) / 60
++        let seconds = clamped % 60
++        if days > 0 {
++            return String(format: "%dd %02d:%02d:%02d", days, hours, minutes, seconds)
++        }
++        return String(format: "%d:%02d:%02d", hours, minutes, seconds)
++    }
++}
+diff --git a/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteCountdownView.swift b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteCountdownView.swift
+new file mode 100644
+index 0000000..99142b0
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteCountdownView.swift
+@@ -0,0 +1,156 @@
++import Foundation
++import UIKit
++import Display
++import TelegramPresentationData
++
++/// Compact inline countdown pill displayed beside a published message's timestamp
++/// when a per-post auto-delete rule is active.
++///
++/// Color mapping follows Telegram's theme tokens:
++/// - `.normal`: `theme.list.itemAccentColor`
++/// - `.warning`: system orange (last 2 hours / ~34%)
++/// - `.urgent`: `theme.list.itemDestructiveColor` (last 30 minutes / ~10%)
++public final class ScheduledAutoDeleteCountdownView: UIView {
++    private let trackLayer = CAShapeLayer()
++    private let progressLayer = CAShapeLayer()
++    private let label = UILabel()
++    private var timer: Timer?
++
++    private var record: ScheduledAutoDeleteRecord?
++    private var theme: PresentationTheme?
++    private var onExpired: ((ScheduledAutoDeleteRecord) -> Void)?
++    private var didFireExpiration = false
++
++    private static let height: CGFloat = 24.0
++    private static let ringSize: CGFloat = 16.0
++    private static let ringLineWidth: CGFloat = 2.0
++
++    public override init(frame: CGRect) {
++        super.init(frame: frame)
++
++        self.layer.cornerRadius = Self.height / 2.0
++        self.layer.borderWidth = UIScreenPixel
++
++        self.trackLayer.fillColor = UIColor.clear.cgColor
++        self.trackLayer.lineWidth = Self.ringLineWidth
++        self.layer.addSublayer(self.trackLayer)
++
++        self.progressLayer.fillColor = UIColor.clear.cgColor
++        self.progressLayer.lineWidth = Self.ringLineWidth
++        self.progressLayer.lineCap = .round
++        self.layer.addSublayer(self.progressLayer)
++
++        self.label.font = UIFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
++        self.label.textAlignment = .left
++        self.addSubview(self.label)
++    }
++
++    public required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    deinit {
++        self.timer?.invalidate()
++    }
++
++    /// Configures the pill for a published post and starts ticking once per second.
++    /// `onExpired` is fired once on the main queue when the timer hits zero so the
++    /// chat controller can remove the message via Telegram's standard deletion flow.
++    public func configure(
++        record: ScheduledAutoDeleteRecord,
++        theme: PresentationTheme,
++        onExpired: @escaping (ScheduledAutoDeleteRecord) -> Void
++    ) {
++        self.record = record
++        self.theme = theme
++        self.onExpired = onExpired
++        self.didFireExpiration = false
++
++        self.updateDisplay(now: Date().timeIntervalSince1970)
++        self.startTimer()
++    }
++
++    public func stop() {
++        self.timer?.invalidate()
++        self.timer = nil
++    }
++
++    public override func sizeThatFits(_ size: CGSize) -> CGSize {
++        let labelSize = self.label.sizeThatFits(size)
++        let width = 4.0 + Self.ringSize + 5.0 + ceil(labelSize.width) + 9.0
++        return CGSize(width: width, height: Self.height)
++    }
++
++    public override func layoutSubviews() {
++        super.layoutSubviews()
++
++        let ringOrigin = CGPoint(
++            x: 4.0,
++            y: floorToScreenPixels((self.bounds.height - Self.ringSize) / 2.0)
++        )
++        let ringRect = CGRect(origin: ringOrigin, size: CGSize(width: Self.ringSize, height: Self.ringSize))
++        let radius = (Self.ringSize - Self.ringLineWidth) / 2.0
++        let center = CGPoint(x: ringRect.midX, y: ringRect.midY)
++        let startAngle = -CGFloat.pi / 2.0
++        let endAngle = startAngle + 2.0 * CGFloat.pi
++        let path = UIBezierPath(arcCenter: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: true).cgPath
++
++        self.trackLayer.path = path
++        self.progressLayer.path = path
++
++        let labelSize = self.label.sizeThatFits(self.bounds.size)
++        self.label.frame = CGRect(
++            x: ringRect.maxX + 5.0,
++            y: floorToScreenPixels((self.bounds.height - labelSize.height) / 2.0),
++            width: ceil(labelSize.width),
++            height: ceil(labelSize.height)
++        )
++    }
++
++    private func startTimer() {
++        self.timer?.invalidate()
++        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
++            guard let self else {
++                return
++            }
++            self.updateDisplay(now: Date().timeIntervalSince1970)
++        }
++        RunLoop.main.add(timer, forMode: .common)
++        self.timer = timer
++    }
++
++    private func updateDisplay(now: TimeInterval) {
++        guard let record = self.record, let theme = self.theme else {
++            return
++        }
++
++        let remaining = record.remainingSeconds(at: now)
++        let progress = ScheduledAutoDeleteConfig.progress(remainingSeconds: remaining, totalSeconds: record.autoDeletePeriod)
++        let phase = ScheduledAutoDeleteConfig.phase(remainingSeconds: remaining, totalSeconds: record.autoDeletePeriod)
++
++        let accent: UIColor
++        switch phase {
++        case .normal:
++            accent = theme.list.itemAccentColor
++        case .warning:
++            accent = UIColor.systemOrange
++        case .urgent, .expired:
++            accent = theme.list.itemDestructiveColor
++        }
++
++        self.backgroundColor = accent.withAlphaComponent(0.12)
++        self.layer.borderColor = accent.withAlphaComponent(0.32).cgColor
++        self.trackLayer.strokeColor = accent.withAlphaComponent(0.22).cgColor
++        self.progressLayer.strokeColor = accent.cgColor
++        self.progressLayer.strokeEnd = CGFloat(progress)
++        self.label.textColor = accent
++        self.label.text = ScheduledAutoDeleteConfig.formatCountdown(remaining)
++        self.setNeedsLayout()
++
++        if phase == .expired && !self.didFireExpiration {
++            self.didFireExpiration = true
++            self.stop()
++            self.onExpired?(record)
++        }
++    }
++}
+diff --git a/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteCustomPickerComponent.swift b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteCustomPickerComponent.swift
+new file mode 100644
+index 0000000..415d728
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteCustomPickerComponent.swift
+@@ -0,0 +1,302 @@
++import Foundation
++import UIKit
++import Display
++import ComponentFlow
++import TelegramPresentationData
++import ButtonComponent
++import PlainButtonComponent
++
++/// Native 3-wheel picker (Days / Hours / Minutes) displayed when the user selects
++/// "Custom..." from the Auto-Delete menu inside the Schedule Message sheet.
++public final class ScheduledAutoDeleteCustomPickerComponent: Component {
++    public let theme: PresentationTheme
++    public let titleText: String
++    public let descriptionText: String
++    public let backText: String
++    public let applyText: String
++    public let initialDuration: Int32
++    public let onBack: () -> Void
++    public let onSelect: (Int32) -> Void
++
++    public init(
++        theme: PresentationTheme,
++        titleText: String,
++        descriptionText: String,
++        backText: String,
++        applyText: String,
++        initialDuration: Int32,
++        onBack: @escaping () -> Void,
++        onSelect: @escaping (Int32) -> Void
++    ) {
++        self.theme = theme
++        self.titleText = titleText
++        self.descriptionText = descriptionText
++        self.backText = backText
++        self.applyText = applyText
++        self.initialDuration = initialDuration
++        self.onBack = onBack
++        self.onSelect = onSelect
++    }
++
++    public static func == (lhs: ScheduledAutoDeleteCustomPickerComponent, rhs: ScheduledAutoDeleteCustomPickerComponent) -> Bool {
++        if lhs.theme !== rhs.theme {
++            return false
++        }
++        if lhs.titleText != rhs.titleText {
++            return false
++        }
++        if lhs.descriptionText != rhs.descriptionText {
++            return false
++        }
++        if lhs.backText != rhs.backText {
++            return false
++        }
++        if lhs.applyText != rhs.applyText {
++            return false
++        }
++        if lhs.initialDuration != rhs.initialDuration {
++            return false
++        }
++        return true
++    }
++
++    public final class View: UIView, UIPickerViewDataSource, UIPickerViewDelegate {
++        private let backButton = ComponentView<Empty>()
++        private let titleLabel = ComponentView<Empty>()
++        private let descriptionLabel = UILabel()
++        private let picker = UIPickerView()
++        private let applyButton = ComponentView<Empty>()
++
++        private var component: ScheduledAutoDeleteCustomPickerComponent?
++        private var hasAppliedInitialSelection = false
++
++        private let dayValues = Array(0...30)
++        private let hourValues = Array(0...23)
++        private let minuteValues = Array(0...59)
++
++        public override init(frame: CGRect) {
++            super.init(frame: frame)
++
++            self.descriptionLabel.numberOfLines = 0
++            self.descriptionLabel.textAlignment = .center
++            self.descriptionLabel.font = Font.regular(14.0)
++            self.addSubview(self.descriptionLabel)
++
++            self.picker.dataSource = self
++            self.picker.delegate = self
++            self.addSubview(self.picker)
++        }
++
++        public required init?(coder: NSCoder) {
++            fatalError("init(coder:) has not been implemented")
++        }
++
++        public func numberOfComponents(in pickerView: UIPickerView) -> Int {
++            return 3
++        }
++
++        public func pickerView(_ pickerView: UIPickerView, numberOfRowsInComponent component: Int) -> Int {
++            switch component {
++            case 0:
++                return self.dayValues.count
++            case 1:
++                return self.hourValues.count
++            default:
++                return self.minuteValues.count
++            }
++        }
++
++        public func pickerView(_ pickerView: UIPickerView, titleForRow row: Int, forComponent component: Int) -> String? {
++            switch component {
++            case 0:
++                return "\(self.dayValues[row])d"
++            case 1:
++                return "\(self.hourValues[row])h"
++            default:
++                return "\(self.minuteValues[row])m"
++            }
++        }
++
++        public func pickerView(_ pickerView: UIPickerView, attributedTitleForRow row: Int, forComponent component: Int) -> NSAttributedString? {
++            guard let text = self.pickerView(pickerView, titleForRow: row, forComponent: component) else {
++                return nil
++            }
++            let color = self.component?.theme.actionSheet.primaryTextColor ?? .label
++            return NSAttributedString(
++                string: text,
++                attributes: [
++                    .foregroundColor: color,
++                    .font: UIFont.monospacedDigitSystemFont(ofSize: 20.0, weight: .medium)
++                ]
++            )
++        }
++
++        private func currentDurationSeconds() -> Int32 {
++            let days = self.dayValues[self.picker.selectedRow(inComponent: 0)]
++            let hours = self.hourValues[self.picker.selectedRow(inComponent: 1)]
++            let minutes = self.minuteValues[self.picker.selectedRow(inComponent: 2)]
++            return ScheduledAutoDeleteConfig.customDuration(days: days, hours: hours, minutes: minutes)
++        }
++
++        func update(
++            component: ScheduledAutoDeleteCustomPickerComponent,
++            availableSize: CGSize,
++            state: EmptyComponentState,
++            environment: Environment<Empty>,
++            transition: ComponentTransition
++        ) -> CGSize {
++            self.component = component
++            self.backgroundColor = component.theme.actionSheet.opaqueItemBackgroundColor
++
++            if !self.hasAppliedInitialSelection {
++                self.hasAppliedInitialSelection = true
++                let parts = ScheduledAutoDeleteConfig.components(from: component.initialDuration)
++                self.picker.selectRow(parts.days, inComponent: 0, animated: false)
++                self.picker.selectRow(parts.hours, inComponent: 1, animated: false)
++                self.picker.selectRow(parts.minutes, inComponent: 2, animated: false)
++            }
++
++            let sideInset: CGFloat = 22.0
++            let topInset: CGFloat = 22.0
++
++            let backSize = self.backButton.update(
++                transition: transition,
++                component: AnyComponent(
++                    PlainButtonComponent(
++                        content: AnyComponent(
++                            Text(
++                                text: component.backText,
++                                font: Font.semibold(16.0),
++                                color: component.theme.list.itemAccentColor
++                            )
++                        ),
++                        action: { [weak self] in
++                            self?.component?.onBack()
++                        }
++                    )
++                ),
++                environment: {},
++                containerSize: availableSize
++            )
++            let backFrame = CGRect(origin: CGPoint(x: sideInset, y: topInset + 4.0), size: backSize)
++            if let backView = self.backButton.view {
++                if backView.superview == nil {
++                    self.addSubview(backView)
++                }
++                transition.setFrame(view: backView, frame: backFrame)
++            }
++
++            let titleSize = self.titleLabel.update(
++                transition: transition,
++                component: AnyComponent(
++                    Text(
++                        text: component.titleText,
++                        font: Font.semibold(17.0),
++                        color: component.theme.actionSheet.primaryTextColor
++                    )
++                ),
++                environment: {},
++                containerSize: CGSize(width: availableSize.width - 140.0, height: 32.0)
++            )
++            let titleFrame = CGRect(
++                origin: CGPoint(
++                    x: floorToScreenPixels((availableSize.width - titleSize.width) / 2.0),
++                    y: topInset + 4.0
++                ),
++                size: titleSize
++            )
++            if let titleView = self.titleLabel.view {
++                if titleView.superview == nil {
++                    self.addSubview(titleView)
++                }
++                transition.setFrame(view: titleView, frame: titleFrame)
++            }
++
++            self.descriptionLabel.text = component.descriptionText
++            self.descriptionLabel.textColor = component.theme.actionSheet.secondaryTextColor
++            let descSize = self.descriptionLabel.sizeThatFits(CGSize(width: availableSize.width - sideInset * 2.0, height: 120.0))
++            let descFrame = CGRect(
++                x: sideInset,
++                y: max(backFrame.maxY, titleFrame.maxY) + 18.0,
++                width: availableSize.width - sideInset * 2.0,
++                height: ceil(descSize.height)
++            )
++            transition.setFrame(view: self.descriptionLabel, frame: descFrame)
++
++            let pickerHeight: CGFloat = 216.0
++            let pickerFrame = CGRect(
++                x: sideInset,
++                y: descFrame.maxY + 12.0,
++                width: availableSize.width - sideInset * 2.0,
++                height: pickerHeight
++            )
++            transition.setFrame(view: self.picker, frame: pickerFrame)
++
++            let applySize = self.applyButton.update(
++                transition: transition,
++                component: AnyComponent(
++                    ButtonComponent(
++                        background: ButtonComponent.Background(
++                            style: .glass,
++                            color: component.theme.list.itemCheckColors.fillColor,
++                            foreground: component.theme.list.itemCheckColors.foregroundColor,
++                            pressedColor: component.theme.list.itemCheckColors.fillColor.withMultipliedAlpha(0.8)
++                        ),
++                        content: AnyComponentWithIdentity(
++                            id: AnyHashable(0 as Int),
++                            component: AnyComponent(
++                                Text(
++                                    text: component.applyText,
++                                    font: Font.semibold(17.0),
++                                    color: component.theme.list.itemCheckColors.foregroundColor
++                                )
++                            )
++                        ),
++                        isEnabled: true,
++                        displaysProgress: false,
++                        action: { [weak self] in
++                            guard let self else {
++                                return
++                            }
++                            self.component?.onSelect(self.currentDurationSeconds())
++                        }
++                    )
++                ),
++                environment: {},
++                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 52.0)
++            )
++            let applyFrame = CGRect(
++                origin: CGPoint(x: sideInset, y: availableSize.height - applySize.height - 20.0),
++                size: applySize
++            )
++            if let applyView = self.applyButton.view {
++                if applyView.superview == nil {
++                    self.addSubview(applyView)
++                }
++                transition.setFrame(view: applyView, frame: applyFrame)
++            }
++
++            return availableSize
++        }
++    }
++
++    public func makeView() -> View {
++        return View(frame: .zero)
++    }
++
++    public func update(
++        view: View,
++        availableSize: CGSize,
++        state: EmptyComponentState,
++        environment: Environment<Empty>,
++        transition: ComponentTransition
++    ) -> CGSize {
++        return view.update(
++            component: self,
++            availableSize: availableSize,
++            state: state,
++            environment: environment,
++            transition: transition
++        )
++    }
++}
+diff --git a/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteStore.swift b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteStore.swift
+new file mode 100644
+index 0000000..70919e7
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ScheduledAutoDelete/Sources/ScheduledAutoDeleteStore.swift
+@@ -0,0 +1,181 @@
++import Foundation
++
++/// Persisted auto-delete rule attached to a single scheduled (or newly published) post.
++///
++/// NOTE: Telegram's official MTProto server currently lacks a per-message TTL paired with
++/// `schedule_date`. This store holds the rule on-device so the entire UX flow works offline
++/// and can be swapped for server-synced fields once supported (see README "Server API").
++public struct ScheduledAutoDeleteRecord: Codable, Equatable {
++    public let peerId: Int64
++    public let messageId: Int32
++    /// Unix timestamp when the post is scheduled to publish.
++    public let publishTimestamp: Int32
++    /// Seconds after `publishTimestamp` when the post should self-destruct.
++    public let autoDeletePeriod: Int32
++
++    public var expirationTimestamp: Int32 {
++        return self.publishTimestamp.addingReportingOverflow(self.autoDeletePeriod).partialValue
++    }
++
++    public init(
++        peerId: Int64,
++        messageId: Int32,
++        publishTimestamp: Int32,
++        autoDeletePeriod: Int32
++    ) {
++        self.peerId = peerId
++        self.messageId = messageId
++        self.publishTimestamp = publishTimestamp
++        self.autoDeletePeriod = ScheduledAutoDeleteConfig.normalizedDuration(autoDeletePeriod)
++            ?? ScheduledAutoDeleteConfig.minDurationSeconds
++    }
++
++    public func remainingSeconds(at now: TimeInterval) -> TimeInterval {
++        return max(0.0, Double(self.expirationTimestamp) - now)
++    }
++
++    public func isExpired(at now: TimeInterval) -> Bool {
++        return now >= Double(self.expirationTimestamp)
++    }
++}
++
++/// Abstract key-value persistence backend so tests can run cleanly in memory.
++public protocol ScheduledAutoDeleteKeyValueStore: AnyObject {
++    func data(forKey key: String) -> Data?
++    func set(_ data: Data?, forKey key: String)
++}
++
++extension UserDefaults: ScheduledAutoDeleteKeyValueStore {
++    public func set(_ data: Data?, forKey key: String) {
++        if let data {
++            self.set(data as Any, forKey: key)
++        } else {
++            self.removeObject(forKey: key)
++        }
++    }
++}
++
++/// Manages per-post auto-delete schedules and exposes due-for-deletion records.
++public final class ScheduledAutoDeleteStore {
++    public static let defaultStorageKey = "org.telegram.scheduledAutoDelete.records.v1"
++    public static let shared = ScheduledAutoDeleteStore()
++
++    private let backingStore: ScheduledAutoDeleteKeyValueStore
++    private let storageKey: String
++    private let nowProvider: () -> TimeInterval
++    private let lock = NSLock()
++    private var records: [String: ScheduledAutoDeleteRecord] = [:]
++
++    public init(
++        backingStore: ScheduledAutoDeleteKeyValueStore = UserDefaults.standard,
++        storageKey: String = ScheduledAutoDeleteStore.defaultStorageKey,
++        nowProvider: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 }
++    ) {
++        self.backingStore = backingStore
++        self.storageKey = storageKey
++        self.nowProvider = nowProvider
++        self.loadLocked()
++    }
++
++    public func setRule(
++        peerId: Int64,
++        messageId: Int32,
++        publishTimestamp: Int32,
++        autoDeletePeriod: Int32?
++    ) {
++        self.lock.lock()
++        defer { self.lock.unlock() }
++
++        let key = Self.key(peerId: peerId, messageId: messageId)
++        guard let normalized = ScheduledAutoDeleteConfig.normalizedDuration(autoDeletePeriod) else {
++            self.records.removeValue(forKey: key)
++            self.saveLocked()
++            return
++        }
++
++        self.records[key] = ScheduledAutoDeleteRecord(
++            peerId: peerId,
++            messageId: messageId,
++            publishTimestamp: publishTimestamp,
++            autoDeletePeriod: normalized
++        )
++        self.saveLocked()
++    }
++
++    public func rule(peerId: Int64, messageId: Int32) -> ScheduledAutoDeleteRecord? {
++        self.lock.lock()
++        defer { self.lock.unlock() }
++        return self.records[Self.key(peerId: peerId, messageId: messageId)]
++    }
++
++    public func rules(forPeerId peerId: Int64) -> [ScheduledAutoDeleteRecord] {
++        self.lock.lock()
++        defer { self.lock.unlock() }
++        return self.records.values
++            .filter { $0.peerId == peerId }
++            .sorted { $0.expirationTimestamp < $1.expirationTimestamp }
++    }
++
++    public func removeRule(peerId: Int64, messageId: Int32) {
++        self.lock.lock()
++        defer { self.lock.unlock() }
++        if self.records.removeValue(forKey: Self.key(peerId: peerId, messageId: messageId)) != nil {
++            self.saveLocked()
++        }
++    }
++
++    /// Returns all records whose expiration timestamp has passed at the current clock time.
++    public func expiredRecords() -> [ScheduledAutoDeleteRecord] {
++        let now = self.nowProvider()
++        self.lock.lock()
++        defer { self.lock.unlock() }
++        return self.records.values
++            .filter { $0.isExpired(at: now) }
++            .sorted { $0.expirationTimestamp < $1.expirationTimestamp }
++    }
++
++    /// Removes and returns all expired records so the caller can delete the messages
++    /// using Telegram's standard deletion path.
++    @discardableResult
++    public func consumeExpiredRecords() -> [ScheduledAutoDeleteRecord] {
++        let expired = self.expiredRecords()
++        guard !expired.isEmpty else {
++            return []
++        }
++        self.lock.lock()
++        defer { self.lock.unlock() }
++        for record in expired {
++            self.records.removeValue(forKey: Self.key(peerId: record.peerId, messageId: record.messageId))
++        }
++        self.saveLocked()
++        return expired
++    }
++
++    /// Clears all persisted rules (useful for demo reset).
++    public func removeAll() {
++        self.lock.lock()
++        defer { self.lock.unlock() }
++        self.records.removeAll()
++        self.saveLocked()
++    }
++
++    private static func key(peerId: Int64, messageId: Int32) -> String {
++        return "\(peerId):\(messageId)"
++    }
++
++    private func loadLocked() {
++        guard let data = self.backingStore.data(forKey: self.storageKey) else {
++            return
++        }
++        if let decoded = try? JSONDecoder().decode([String: ScheduledAutoDeleteRecord].self, from: data) {
++            self.records = decoded
++        }
++    }
++
++    private func saveLocked() {
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.sortedKeys]
++        let data = try? encoder.encode(self.records)
++        self.backingStore.set(data, forKey: self.storageKey)
++    }
++}
+diff --git a/submodules/TelegramUI/Components/ChatScheduleTimeController/BUILD b/submodules/TelegramUI/Components/ChatScheduleTimeController/BUILD
+index 90488ae..9a487ba 100644
+--- a/submodules/TelegramUI/Components/ChatScheduleTimeController/BUILD
++++ b/submodules/TelegramUI/Components/ChatScheduleTimeController/BUILD
+@@ -38,6 +38,7 @@ swift_library(
+         "//submodules/TelegramUI/Components/GlassBarButtonComponent",
+         "//submodules/TelegramUI/Components/PlainButtonComponent",
+         "//submodules/Components/LottieAnimationComponent",
++        "//submodules/TelegramUI/Components/Chat/ScheduledAutoDelete",
+     ],
+     visibility = [
+         "//visibility:public",
+diff --git a/submodules/TelegramUI/Components/ChatScheduleTimeController/Sources/ChatScheduleTimeScreen.swift b/submodules/TelegramUI/Components/ChatScheduleTimeController/Sources/ChatScheduleTimeScreen.swift
+index 101c04e..1d4f716 100644
+--- a/submodules/TelegramUI/Components/ChatScheduleTimeController/Sources/ChatScheduleTimeScreen.swift
++++ b/submodules/TelegramUI/Components/ChatScheduleTimeController/Sources/ChatScheduleTimeScreen.swift
+@@ -19,6 +19,7 @@ import GlassBarButtonComponent
+ import DatePickerNode
+ import UndoUI
+ import TooltipUI
++import ScheduledAutoDelete
+ 
+ private let calendar = Calendar(identifier: .gregorian)
+ 
+@@ -27,9 +28,11 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+     
+     public class ExternalState {
+         public fileprivate(set) var repeatValueFrame: CGRect
++        public fileprivate(set) var autoDeleteValueFrame: CGRect
+         
+         public init() {
+             self.repeatValueFrame = .zero
++            self.autoDeleteValueFrame = .zero
+         }
+     }
+     
+@@ -37,6 +40,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+     let mode: ChatScheduleTimeScreen.Mode
+     let currentTime: Int32?
+     let currentRepeatPeriod: Int32?
++    let currentAutoDeletePeriod: Int32?
+     let suggestedTime: Int32?
+     let minimalTime: Int32?
+     let silentPosting: Bool
+@@ -50,6 +54,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+         mode: ChatScheduleTimeScreen.Mode,
+         currentTime: Int32?,
+         currentRepeatPeriod: Int32?,
++        currentAutoDeletePeriod: Int32?,
+         suggestedTime: Int32?,
+         minimalTime: Int32?,
+         silentPosting: Bool,
+@@ -61,6 +66,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+         self.mode = mode
+         self.currentTime = currentTime
+         self.currentRepeatPeriod = currentRepeatPeriod
++        self.currentAutoDeletePeriod = currentAutoDeletePeriod
+         self.suggestedTime = suggestedTime
+         self.minimalTime = minimalTime
+         self.silentPosting = silentPosting
+@@ -96,8 +102,14 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+         private let repeatTitle = ComponentView<Empty>()
+         private let repeatValue = ComponentView<Empty>()
+         
++        private let autoDeleteSeparator = SimpleLayer()
++        private let autoDeleteTitle = ComponentView<Empty>()
++        private let autoDeleteValue = ComponentView<Empty>()
++        
+         private var timePicker = ComponentView<Empty>()
+         private var repeatPicker = ComponentView<Empty>()
++        private var autoDeletePicker = ComponentView<Empty>()
++        private var customAutoDeletePicker = ComponentView<Empty>()
+         
+         private var component: ChatScheduleTimeSheetContentComponent?
+         private(set) weak var state: EmptyComponentState?
+@@ -115,8 +127,11 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+         
+         private var isPickingTime = false
+         private var isPickingRepeatPeriod = false
++        private var isPickingAutoDelete = false
++        private var isPickingCustomAutoDelete = false
+                 
+         private var repeatPeriod: Int32?
++        private var autoDeletePeriod: Int32?
+         
+         private let dateFormatter: DateFormatter
+         
+@@ -253,6 +268,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+                     self.updateMinimumDate(currentTime: component.currentTime, minimalTime: component.minimalTime)
+                 }
+                 self.repeatPeriod = component.currentRepeatPeriod
++                self.autoDeletePeriod = component.currentAutoDeletePeriod
+             }
+                         
+             self.component = component
+@@ -414,8 +430,9 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+                                 guard let self else {
+                                     return
+                                 }
+-                                if self.isPickingRepeatPeriod {
++                                if self.isPickingRepeatPeriod || self.isPickingAutoDelete {
+                                     self.isPickingRepeatPeriod = false
++                                    self.isPickingAutoDelete = false
+                                 } else {
+                                     self.isPickingTime = !self.isPickingTime
+                                 }
+@@ -441,6 +458,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+             }
+             
+             var repeatValueFrame = CGRect()
++            var autoDeleteValueFrame = CGRect()
+             if case .format = component.mode {
+                 contentHeight += 8.0
+             } else if case .search = component.mode {
+@@ -510,8 +528,9 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+                                 guard let self else {
+                                     return
+                                 }
+-                                if self.isPickingTime {
++                                if self.isPickingTime || self.isPickingAutoDelete {
+                                     self.isPickingTime = false
++                                    self.isPickingAutoDelete = false
+                                 } else {
+                                     self.isPickingRepeatPeriod = !self.isPickingRepeatPeriod
+                                 }
+@@ -530,7 +549,72 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+                     }
+                     transition.setFrame(view: repeatValueView, frame: repeatValueFrame)
+                 }
+-                contentHeight += 70.0
++                contentHeight += 56.0
++                
++                if case .scheduledMessages = component.mode {
++                    transition.setFrame(layer: self.autoDeleteSeparator, frame: CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: CGSize(width: availableSize.width - sideInset * 2.0, height: UIScreenPixel)))
++                    self.autoDeleteSeparator.backgroundColor = environment.theme.list.itemBlocksSeparatorColor.cgColor
++                    if self.autoDeleteSeparator.superlayer == nil {
++                        self.layer.addSublayer(self.autoDeleteSeparator)
++                    }
++                    
++                    let autoDeleteTitleSize = self.autoDeleteTitle.update(
++                        transition: transition,
++                        component: AnyComponent(
++                            Text(text: strings.ScheduleMessage_AutoDelete, font: Font.regular(17.0), color: environment.theme.actionSheet.primaryTextColor)
++                        ),
++                        environment: {},
++                        containerSize: availableSize
++                    )
++                    let autoDeleteTitleFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight + 16.0), size: autoDeleteTitleSize)
++                    if let autoDeleteTitleView = self.autoDeleteTitle.view {
++                        if autoDeleteTitleView.superview == nil {
++                            self.addSubview(autoDeleteTitleView)
++                        }
++                        transition.setFrame(view: autoDeleteTitleView, frame: autoDeleteTitleFrame)
++                    }
++                    
++                    let autoDeleteString = self.autoDeletePeriod == nil ? strings.ScheduleMessage_AutoDelete_Off : ScheduledAutoDeleteConfig.displayLabel(for: self.autoDeletePeriod)
++                    let autoDeleteValueSize = self.autoDeleteValue.update(
++                        transition: transition,
++                        component: AnyComponent(
++                            PlainButtonComponent(
++                                content: AnyComponent(
++                                    ButtonContentComponent(
++                                        theme: environment.theme,
++                                        text: autoDeleteString,
++                                        isActive: self.isPickingAutoDelete,
++                                        isLocked: false
++                                    )
++                                ),
++                                action: { [weak self] in
++                                    guard let self else {
++                                        return
++                                    }
++                                    if self.isPickingTime || self.isPickingRepeatPeriod {
++                                        self.isPickingTime = false
++                                        self.isPickingRepeatPeriod = false
++                                    } else {
++                                        self.isPickingAutoDelete = !self.isPickingAutoDelete
++                                    }
++                                    self.state?.updated()
++                                }
++                            )
++                        ),
++                        environment: {},
++                        containerSize: availableSize
++                    )
++                    autoDeleteValueFrame = CGRect(origin: CGPoint(x: availableSize.width - sideInset - autoDeleteValueSize.width, y: contentHeight + 10.0), size: autoDeleteValueSize)
++                    if let autoDeleteValueView = self.autoDeleteValue.view {
++                        if autoDeleteValueView.superview == nil {
++                            self.addSubview(autoDeleteValueView)
++                        }
++                        transition.setFrame(view: autoDeleteValueView, frame: autoDeleteValueFrame)
++                    }
++                    contentHeight += 70.0
++                } else {
++                    contentHeight += 14.0
++                }
+             }
+             
+             let time = stringForMessageTimestamp(timestamp: Int32(date.timeIntervalSince1970), dateTimeFormat: environment.dateTimeFormat)
+@@ -583,6 +667,7 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+                             ChatScheduleTimeScreen.Result(
+                                 time: Int32(self.date?.timeIntervalSince1970 ?? 0),
+                                 repeatPeriod: self.repeatPeriod,
++                                autoDeletePeriod: self.autoDeletePeriod,
+                                 silentPosting: self.isSilentPosting
+                             )
+                         )
+@@ -846,6 +931,102 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+             }
+             
+             component.externalState.repeatValueFrame = repeatValueFrame
++            component.externalState.autoDeleteValueFrame = autoDeleteValueFrame
++            
++            if self.isPickingAutoDelete && !self.isPickingCustomAutoDelete {
++                let _ = self.autoDeletePicker.update(
++                    transition: transition,
++                    component: AnyComponent(
++                        MenuComponent(
++                            theme: environment.theme,
++                            sourceFrame: autoDeleteValueFrame,
++                            component: AnyComponent(AutoDeleteMenuComponent(
++                                theme: environment.theme,
++                                strings: strings,
++                                value: self.autoDeletePeriod,
++                                valueUpdated: { [weak self] value in
++                                    guard let self else {
++                                        return
++                                    }
++                                    self.isPickingAutoDelete = false
++                                    self.autoDeletePeriod = ScheduledAutoDeleteConfig.normalizedDuration(value)
++                                    self.state?.updated()
++                                },
++                                openCustom: { [weak self] in
++                                    guard let self else {
++                                        return
++                                    }
++                                    self.isPickingAutoDelete = false
++                                    self.isPickingCustomAutoDelete = true
++                                    self.state?.updated()
++                                }
++                            )),
++                            dismiss: { [weak self] in
++                                guard let self else {
++                                    return
++                                }
++                                self.isPickingAutoDelete = false
++                                self.state?.updated()
++                            }
++                        )
++                    ),
++                    environment: {},
++                    containerSize: contentSize
++                )
++                let pickerFrame = CGRect(origin: .zero, size: contentSize)
++                if let pickerView = self.autoDeletePicker.view as? MenuComponent.View {
++                    if pickerView.superview == nil {
++                        self.addSubview(pickerView)
++                        pickerView.animateIn()
++                    }
++                    transition.setFrame(view: pickerView, frame: pickerFrame)
++                }
++            } else if let pickerView = self.autoDeletePicker.view as? MenuComponent.View, pickerView.superview != nil {
++                self.autoDeletePicker = ComponentView()
++                pickerView.animateOut(completion: {
++                    pickerView.removeFromSuperview()
++                })
++            }
++            
++            if self.isPickingCustomAutoDelete {
++                let _ = self.customAutoDeletePicker.update(
++                    transition: transition,
++                    component: AnyComponent(ScheduledAutoDeleteCustomPickerComponent(
++                        theme: environment.theme,
++                        titleText: strings.ScheduleMessage_AutoDelete_CustomTitle,
++                        descriptionText: strings.ScheduleMessage_AutoDelete_CustomDescription,
++                        backText: strings.ScheduleMessage_AutoDelete_Back,
++                        applyText: strings.ScheduleMessage_AutoDelete_CustomApply,
++                        initialDuration: self.autoDeletePeriod ?? ScheduledAutoDeletePreset.sixHours.rawValue,
++                        onBack: { [weak self] in
++                            guard let self else {
++                                return
++                            }
++                            self.isPickingCustomAutoDelete = false
++                            self.state?.updated()
++                        },
++                        onSelect: { [weak self] seconds in
++                            guard let self else {
++                                return
++                            }
++                            self.isPickingCustomAutoDelete = false
++                            self.autoDeletePeriod = ScheduledAutoDeleteConfig.normalizedDuration(seconds)
++                            self.state?.updated()
++                        }
++                    )),
++                    environment: {},
++                    containerSize: contentSize
++                )
++                if let customView = self.customAutoDeletePicker.view {
++                    if customView.superview == nil {
++                        self.addSubview(customView)
++                    }
++                    transition.setFrame(view: customView, frame: CGRect(origin: .zero, size: contentSize))
++                }
++            } else if let customView = self.customAutoDeletePicker.view, customView.superview != nil {
++                self.customAutoDeletePicker = ComponentView()
++                customView.removeFromSuperview()
++            }
+             
+             let barButtonSize = CGSize(width: 44.0, height: 44.0)
+             let cancelSize = self.cancel.update(
+@@ -962,6 +1143,7 @@ private final class ChatScheduleTimeScreenComponent: Component {
+     let mode: ChatScheduleTimeScreen.Mode
+     let currentTime: Int32?
+     let currentRepeatPeriod: Int32?
++    let currentAutoDeletePeriod: Int32?
+     let suggestedTime: Int32?
+     let minimalTime: Int32?
+     let silentPosting: Bool
+@@ -971,6 +1153,7 @@ private final class ChatScheduleTimeScreenComponent: Component {
+         mode: ChatScheduleTimeScreen.Mode,
+         currentTime: Int32?,
+         currentRepeatPeriod: Int32?,
++        currentAutoDeletePeriod: Int32?,
+         suggestedTime: Int32?,
+         minimalTime: Int32?,
+         silentPosting: Bool
+@@ -979,6 +1162,7 @@ private final class ChatScheduleTimeScreenComponent: Component {
+         self.mode = mode
+         self.currentTime = currentTime
+         self.currentRepeatPeriod = currentRepeatPeriod
++        self.currentAutoDeletePeriod = currentAutoDeletePeriod
+         self.suggestedTime = suggestedTime
+         self.minimalTime = minimalTime
+         self.silentPosting = silentPosting
+@@ -997,6 +1181,9 @@ private final class ChatScheduleTimeScreenComponent: Component {
+         if lhs.currentRepeatPeriod != rhs.currentRepeatPeriod {
+             return false
+         }
++        if lhs.currentAutoDeletePeriod != rhs.currentAutoDeletePeriod {
++            return false
++        }
+         if lhs.minimalTime != rhs.minimalTime {
+             return false
+         }
+@@ -1055,6 +1242,7 @@ private final class ChatScheduleTimeScreenComponent: Component {
+                         mode: component.mode,
+                         currentTime: component.currentTime,
+                         currentRepeatPeriod: component.currentRepeatPeriod,
++                        currentAutoDeletePeriod: component.currentAutoDeletePeriod,
+                         suggestedTime: component.suggestedTime,
+                         minimalTime: component.minimalTime,
+                         silentPosting: component.silentPosting,
+@@ -1137,11 +1325,13 @@ public class ChatScheduleTimeScreen: ViewControllerComponentContainer {
+     public struct Result {
+         public let time: Int32
+         public let repeatPeriod: Int32?
++        public let autoDeletePeriod: Int32?
+         public let silentPosting: Bool
+         
+-        public init(time: Int32, repeatPeriod: Int32?, silentPosting: Bool = false) {
++        public init(time: Int32, repeatPeriod: Int32?, autoDeletePeriod: Int32? = nil, silentPosting: Bool = false) {
+             self.time = time
+             self.repeatPeriod = repeatPeriod
++            self.autoDeletePeriod = autoDeletePeriod
+             self.silentPosting = silentPosting
+         }
+     }
+@@ -1153,6 +1343,7 @@ public class ChatScheduleTimeScreen: ViewControllerComponentContainer {
+         mode: Mode,
+         currentTime: Int32?,
+         currentRepeatPeriod: Int32? = nil,
++        currentAutoDeletePeriod: Int32? = nil,
+         suggestedTime: Int32? = nil,
+         minimalTime: Int32? = nil,
+         silentPosting: Bool = false,
+@@ -1166,6 +1357,7 @@ public class ChatScheduleTimeScreen: ViewControllerComponentContainer {
+             mode: mode,
+             currentTime: currentTime,
+             currentRepeatPeriod: currentRepeatPeriod,
++            currentAutoDeletePeriod: currentAutoDeletePeriod,
+             suggestedTime: suggestedTime,
+             minimalTime: minimalTime,
+             silentPosting: silentPosting
+@@ -1861,3 +2053,182 @@ private final class TimeMenuComponent: Component {
+         return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
+     }
+ }
++
++private final class AutoDeleteMenuComponent: Component {
++    let theme: PresentationTheme
++    let strings: PresentationStrings
++    let value: Int32?
++    let valueUpdated: (Int32?) -> Void
++    let openCustom: () -> Void
++    
++    init(
++        theme: PresentationTheme,
++        strings: PresentationStrings,
++        value: Int32?,
++        valueUpdated: @escaping (Int32?) -> Void,
++        openCustom: @escaping () -> Void
++    ) {
++        self.theme = theme
++        self.strings = strings
++        self.value = value
++        self.valueUpdated = valueUpdated
++        self.openCustom = openCustom
++    }
++
++    public static func ==(lhs: AutoDeleteMenuComponent, rhs: AutoDeleteMenuComponent) -> Bool {
++        if lhs.theme !== rhs.theme {
++            return false
++        }
++        if lhs.strings !== rhs.strings {
++            return false
++        }
++        if lhs.value != rhs.value {
++            return false
++        }
++        return true
++    }
++
++    public final class View: UIView {
++        private let offItem = ComponentView<Empty>()
++        private let separator = SimpleLayer()
++        private var itemViews: [Int32: ComponentView<Empty>] = [:]
++        private let customSeparator = SimpleLayer()
++        private let customItem = ComponentView<Empty>()
++        
++        private var component: AutoDeleteMenuComponent?
++        private var width: CGFloat?
++        
++        public override init(frame: CGRect) {
++            super.init(frame: frame)
++            
++            self.layer.addSublayer(self.separator)
++            self.layer.addSublayer(self.customSeparator)
++        }
++        
++        public required init?(coder: NSCoder) {
++            fatalError("init(coder:) has not been implemented")
++        }
++        
++        func update(component: AutoDeleteMenuComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
++            self.component = component
++            
++            let sideInset: CGFloat = 18.0
++            let itemHeight: CGFloat = 40.0
++            
++            var maxWidth: CGFloat = 184.0
++            
++            let offSize = self.offItem.update(
++                transition: transition,
++                component: AnyComponent(
++                    MenuButtonComponent(
++                        theme: component.theme,
++                        text: component.strings.ScheduleMessage_AutoDelete_Off,
++                        isSelected: component.value == nil,
++                        width: self.width,
++                        action: { [weak self] in
++                            self?.component?.valueUpdated(nil)
++                        }
++                    )
++                ),
++                environment: {},
++                containerSize: CGSize(width: availableSize.width, height: itemHeight)
++            )
++            maxWidth = max(maxWidth, offSize.width)
++            if let offView = self.offItem.view {
++                if offView.superview == nil {
++                    self.addSubview(offView)
++                }
++                transition.setFrame(view: offView, frame: CGRect(origin: CGPoint(x: 0.0, y: 12.0), size: offSize))
++            }
++            
++            var originY: CGFloat = 72.0
++            for preset in ScheduledAutoDeleteConfig.presets {
++                let itemView: ComponentView<Empty>
++                if let current = self.itemViews[preset] {
++                    itemView = current
++                } else {
++                    itemView = ComponentView()
++                    self.itemViews[preset] = itemView
++                }
++                
++                let itemSize = itemView.update(
++                    transition: transition,
++                    component: AnyComponent(
++                        MenuButtonComponent(
++                            theme: component.theme,
++                            text: ScheduledAutoDeleteConfig.displayLabel(for: preset),
++                            isSelected: component.value == preset,
++                            width: self.width,
++                            action: { [weak self] in
++                                self?.component?.valueUpdated(preset)
++                            }
++                        )
++                    ),
++                    environment: {},
++                    containerSize: CGSize(width: availableSize.width, height: itemHeight)
++                )
++                maxWidth = max(maxWidth, itemSize.width)
++                if let view = itemView.view {
++                    if view.superview == nil {
++                        self.addSubview(view)
++                    }
++                    transition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: 0.0, y: originY), size: itemSize))
++                }
++                originY += itemHeight
++            }
++            
++            let customSepY = originY + 8.0
++            originY += 18.0
++            
++            let customSize = self.customItem.update(
++                transition: transition,
++                component: AnyComponent(
++                    MenuButtonComponent(
++                        theme: component.theme,
++                        text: component.strings.ScheduleMessage_AutoDelete_Custom,
++                        isSelected: component.value.map { !ScheduledAutoDeleteConfig.presets.contains($0) } ?? false,
++                        width: self.width,
++                        action: { [weak self] in
++                            self?.component?.openCustom()
++                        }
++                    )
++                ),
++                environment: {},
++                containerSize: CGSize(width: availableSize.width, height: itemHeight)
++            )
++            maxWidth = max(maxWidth, customSize.width)
++            if let customView = self.customItem.view {
++                if customView.superview == nil {
++                    self.addSubview(customView)
++                }
++                transition.setFrame(view: customView, frame: CGRect(origin: CGPoint(x: 0.0, y: originY), size: customSize))
++            }
++            originY += itemHeight + 8.0
++            
++            let size = CGSize(width: maxWidth, height: originY)
++            
++            self.separator.backgroundColor = component.theme.contextMenu.primaryColor.withMultipliedAlpha(0.5).cgColor
++            self.separator.frame = CGRect(origin: CGPoint(x: sideInset, y: 62.0), size: CGSize(width: size.width - sideInset * 2.0, height: UIScreenPixel))
++            
++            self.customSeparator.backgroundColor = component.theme.contextMenu.primaryColor.withMultipliedAlpha(0.5).cgColor
++            self.customSeparator.frame = CGRect(origin: CGPoint(x: sideInset, y: customSepY), size: CGSize(width: size.width - sideInset * 2.0, height: UIScreenPixel))
++            
++            if self.width == nil {
++                self.width = maxWidth
++                Queue.mainQueue().justDispatch {
++                    state.updated()
++                }
++            }
++            
++            return size
++        }
++    }
++
++    public func makeView() -> View {
++        return View(frame: CGRect())
++    }
++
++    public func update(view: View, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
++        return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/ChatController.swift b/submodules/TelegramUI/Sources/ChatController.swift
+index f32b3c1..6f6840b 100644
+--- a/submodules/TelegramUI/Sources/ChatController.swift
++++ b/submodules/TelegramUI/Sources/ChatController.swift
+@@ -90,6 +90,7 @@ import ChatEntityKeyboardInputNode
+ import StorageUsageScreen
+ import AvatarEditorScreen
+ import ChatScheduleTimeController
++import ScheduledAutoDelete
+ import ICloudResources
+ import StoryContainerScreen
+ import MoreHeaderButton
+@@ -11054,7 +11055,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+         })
+     }
+     
+-    func presentScheduleTimePicker(style: ChatScheduleTimeControllerStyle = .default, selectedTime: Int32? = nil, selectedRepeatPeriod: Int32? = nil, dismissByTapOutside: Bool = true, presentInOverlay: Bool = false, completion: @escaping (ChatScheduleTimeScreen.Result) -> Void) {
++    func presentScheduleTimePicker(style: ChatScheduleTimeControllerStyle = .default, selectedTime: Int32? = nil, selectedRepeatPeriod: Int32? = nil, selectedAutoDeletePeriod: Int32? = nil, dismissByTapOutside: Bool = true, presentInOverlay: Bool = false, completion: @escaping (ChatScheduleTimeScreen.Result) -> Void) {
+         guard let peerId = self.chatLocation.peerId else {
+             return
+         }
+@@ -11084,10 +11085,22 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+                 mode: mode,
+                 currentTime: selectedTime,
+                 currentRepeatPeriod: selectedRepeatPeriod,
++                currentAutoDeletePeriod: selectedAutoDeletePeriod,
+                 minimalTime: strongSelf.presentationInterfaceState.slowmodeState?.timeout,
+                 silentPosting: strongSelf.presentationInterfaceState.interfaceState.silentPosting,
+                 isDark: style == .media,
+                 completion: { result in
++                    // Persist per-post auto-delete rule locally keyed by pending schedule time.
++                    // Once the server assigns a MessageId (or supports auto_delete_period natively),
++                    // re-key or remove this local entry.
++                    if let period = result.autoDeletePeriod, result.time > 0 {
++                        ScheduledAutoDeleteStore.shared.setRule(
++                            peerId: peer.id.id._internalGetInt64Value(),
++                            messageId: -result.time,
++                            publishTimestamp: result.time,
++                            autoDeletePeriod: period
++                        )
++                    }
+                     completion(result)
+                 }
+             )
